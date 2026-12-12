@@ -8,6 +8,6 @@ python3 export_layers.py
 cd ..
 pkill -x Lens 2>/dev/null || true
 sleep 1
-open -a "$PWD/Lens.app" --args --toggle f13 --serial
+open -a "$PWD/Lens.app" --args --toggle f13 --serial --fade --show-on-layer --hide-base
 sleep 1
 pgrep -x Lens >/dev/null && echo "overlay restarted" || echo "did not start; see lens.log"
