@@ -663,11 +663,21 @@ final class Controller: NSObject {
     let alwaysOn: Bool, placing: Bool, posPath: String
     let toggleUsage: Int?
     let useSerial: Bool
+    let showOnLayer: Bool
+    let hideBase: Bool
     var alwaysGrab = false
     var dragMods: Set<String> = ["control", "alt"]
     private var hideWork: DispatchWorkItem?
     private var lastLayer = -1
     private var pinned = false
+    /// A layer above the base is active, so the overlay must not fade.
+    private var holding: Bool { showOnLayer && !pinned && lastLayer > 0 }
+    /// --hide-base: nothing to show here, unless the drag keys ask for the overlay.
+    /// Not view.grabbable: that is always true under --grab.
+    private var baseHidden: Bool {
+        guard hideBase, !placing, !pinned, lastLayer <= 0 else { return false }
+        return dragMods.isEmpty || !dragMods.isSubset(of: tap.flags.grabBits)
+    }
     private var stashed = false
     private var warnedPort = false
     /// The Neuron answers in ~1 ms; 20 Hz is imperceptible and far gentler on it.
@@ -689,7 +699,7 @@ final class Controller: NSObject {
          forcedLayer: Int?, toggleUsage: Int?, useSerial: Bool,
          showColors: Bool, rotateLabels: Bool, glass: Bool, opacity: CGFloat,
          pill: Bool, drillBase: Bool, drillMisses: Bool,
-         alwaysOn: Bool, placing: Bool, grab: Bool,
+         alwaysOn: Bool, showOnLayer: Bool, hideBase: Bool, placing: Bool, grab: Bool,
          dragMods: Set<String>, anchor: Anchor?) {
         let alwaysGrabInit = grab
         self.focus = Focus(port: port)
@@ -698,6 +708,8 @@ final class Controller: NSObject {
         self.posPath = posPath
         self.toggleUsage = toggleUsage
         self.useSerial = useSerial
+        self.showOnLayer = showOnLayer
+        self.hideBase = hideBase
         self.mapPath = mapPath
         self.glass = glass
         self.opacity = opacity
@@ -791,6 +803,7 @@ final class Controller: NSObject {
                 }
                 self.view.needsDisplay = true
             }
+            if !self.tap.down.isEmpty { self.syncLayer() }   // before lastKey reads the layer
             self.view.pressed = self.tap.down
             self.view.shifted = self.tap.flags.contains(.maskShift)
             if let u = self.tap.down.first,
@@ -1112,13 +1125,45 @@ final class Controller: NSObject {
 
     private func show(fade: Bool) {
         hideWork?.cancel()
+        syncLayer()
         if stashed { panel.ignoresMouseEvents = true; panel.alphaValue = 0; return }
-        panel.alphaValue = opacity
+        if baseHidden {
+            if panel.alphaValue > 0 { fadeOut(duration: 0.15) }
+            return
+        }
+        // Through the animator, so it replaces a fade still in flight. Set directly,
+        // that fade could finish afterwards and hide what was just shown.
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0; panel.animator().alphaValue = opacity
+        }
         panel.ignoresMouseEvents = !takesClicks
-        guard fade, !alwaysOn else { return }
+        guard fade, !alwaysOn, !holding else { return }
         let w = DispatchWorkItem { [weak self] in self?.fadeOut(duration: 0.45) }
         hideWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: w)
+    }
+
+    /// After a release the view keeps the layer just left while it fades. Catch up
+    /// with the board before anything is shown again.
+    private func syncLayer() {
+        guard showOnLayer, !baseHidden, !pinned, lastLayer >= 0,
+              view.layerIndex != lastLayer else { return }
+        view.layerIndex = lastLayer
+        view.needsDisplay = true
+    }
+
+    /// The held layer was let go: fade now, without flashing the base keymap.
+    private func releaseHold() {
+        hideWork?.cancel()
+        guard !alwaysOn, !stashed else { return }
+        fadeOut(duration: 0.45)
+    }
+
+    /// The serial link went away. The release would never be seen, so assume it.
+    private func dropHold() {
+        guard holding else { return }
+        lastLayer = 0
+        releaseHold()
     }
 
     private func poll() {
@@ -1126,6 +1171,7 @@ final class Controller: NSObject {
             guard let self else { return }
             if self.bazecorUp {                       // hand the Neuron back, at once
                 if self.focus.isOpen { self.focus.close() }
+                DispatchQueue.main.async { self.dropHold() }
                 self.q.asyncAfter(deadline: .now() + 1.0) { self.poll() }
                 return
             }
@@ -1135,6 +1181,7 @@ final class Controller: NSObject {
                     print("serial: cannot open \(self.focus.port) — retrying")
                 }
                 DispatchQueue.main.async {
+                    self.dropHold()
                     self.view.note("no Neuron on \(self.focus.port)", short: "no Neuron")
                     self.view.needsDisplay = true
                 }
@@ -1149,8 +1196,10 @@ final class Controller: NSObject {
             let n = self.focus.activeLayer()
             DispatchQueue.main.async {
                 if let n, n != self.lastLayer, !self.pinned {
+                    let wasHolding = self.holding
                     self.lastLayer = n
                     self.view.note(nil)
+                    if wasHolding && !self.holding { self.releaseHold(); return }
                     self.view.layerIndex = n
                     self.view.needsDisplay = true
                     self.show(fade: true)
@@ -1188,6 +1237,9 @@ if args.contains("--help") {
       --grab        always draggable (gives up click-through)
       --drag-mods   hold these to grab it, default cmd,shift
       --fade        hide again 1.6 s after a change (default: stay visible)
+      --show-on-layer  like --fade, but stay up while a layer above the base is
+                    active, and fade when it is released (needs --serial)
+      --hide-base   like --show-on-layer, but never show the base layer
       --always      kept for compatibility; visible is now the default
       --replace     take over from a copy that is already running
       --no-colors   plain keys instead of your LED colours
@@ -1277,13 +1329,24 @@ func findPort() -> String {
     return "/dev/" + (found.first ?? "cu.usbmodem1101")
 }
 
+let useSerial = flag("serial", "serial", true)
+/// Implies --show-on-layer: the layers above are all that is left to show.
+let hideBase = flag("hide-base", "hideBase", false)
+/// Implies --fade: an overlay that never hides has nothing to hold up.
+let showOnLayer = hideBase || flag("show-on-layer", "showOnLayer", false)
+if hideBase && !useSerial {
+    err("lens: --hide-base needs the serial link to see the layer; with --no-serial the overlay never shows")
+} else if showOnLayer && !useSerial {
+    err("lens: --show-on-layer needs the serial link to see the layer; with --no-serial it only fades")
+}
+
 let c = Controller(port: findPort(),
                    mapPath: setting("map", "map", Paths.of("layers.json")),
                    posPath: Paths.of("position.json"),
                    width: CGFloat(Double(setting("width", "width", "760")) ?? 760),
                    forcedLayer: Int(opt("--layer", "")).map { $0 - 1 },
                    toggleUsage: parseToggle(setting("toggle", "toggle", "f13")),
-                   useSerial: flag("serial", "serial", true),
+                   useSerial: useSerial,
                    showColors: flag("colors", "colors", true),
                    rotateLabels: flag("rotate-labels", "rotateLabels", true),
                    glass: flag("glass", "glass", true),
@@ -1291,7 +1354,9 @@ let c = Controller(port: findPort(),
                    pill: flag("pill", "pill", false),
                    drillBase: flag("drill-base", "drillBase", true),
                    drillMisses: flag("drill-misses", "drillMisses", true),
-                   alwaysOn: !flag("fade", "fade", false),
+                   alwaysOn: !(showOnLayer || flag("fade", "fade", false)),
+                   showOnLayer: showOnLayer,
+                   hideBase: hideBase,
                    placing: placing,
                    grab: flag("grab", "grab", false),
                    dragMods: Set(setting("drag-mods", "dragMods", "cmd,shift")

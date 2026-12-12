@@ -123,6 +123,8 @@ Pass after `--args`, or leave them in `refresh.sh`. They persist in `config.json
 | `--width 900` | resize |
 | `--no-colors` | plain keys instead of your LED colours |
 | `--fade` | hide 1.6 s after a change |
+| `--show-on-layer` | like `--fade`, but stay up while a layer above the base is active; needs `--serial` |
+| `--hide-base` | like `--show-on-layer`, but never show the base layer |
 | `--grab` | always draggable, gives up click-through |
 | `--drag-mods cmd,shift` | hold these to grab it instead of `--grab` |
 | `--upright-labels` | do not turn the thumb legends with the caps |
